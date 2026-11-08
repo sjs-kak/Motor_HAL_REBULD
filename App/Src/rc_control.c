@@ -11,6 +11,7 @@ _Static_assert(CFG_RC_THROTTLE_CH != CFG_RC_STEERING_CH && CFG_RC_ENABLE_CH != C
                CFG_RC_ENABLE_CH != CFG_RC_STEERING_CH, "RC channels must differ");
 _Static_assert(CFG_RC_MAX_SPEED_HZ > 0 && CFG_RC_MAX_SPEED_HZ <= CFG_PUL_MAX_HZ, "RC speed limit");
 _Static_assert(CFG_RC_PIVOT_MAX_HZ >= 0 && CFG_RC_PIVOT_MAX_HZ <= CFG_RC_MAX_SPEED_HZ, "RC pivot limit");
+_Static_assert(CFG_RC_DRIVE_TURN_PERCENT > 0 && CFG_RC_DRIVE_TURN_PERCENT < 100, "RC driving turn ratio");
 _Static_assert(CFG_RC_INPUT_MIN_US + CFG_RC_DEADBAND_US < CFG_RC_INPUT_CENTER_US &&
                CFG_RC_INPUT_CENTER_US + CFG_RC_DEADBAND_US < CFG_RC_INPUT_MAX_US, "RC deadband");
 
@@ -95,7 +96,8 @@ void RcControl_Tick(u32 nowMs)
         Rc_Stop(RC_WAIT_SIGNAL, 1);
         return;
     }
-    /* RX may finish between the caller reading its tick and this snapshot. */
+    /* 调用方读取时刻后、获取帧快照前，接收中断可能刚好收完一帧。
+     * 对齐这至多 1ms 的时差，避免无符号相减把新帧误判为超时。 */
     if ((u32)(frame.received_ms - nowMs) <= 1U) { nowMs = frame.received_ms; }
     s_status.frame_age_ms = nowMs - frame.received_ms;
     if (s_status.frame_age_ms >= CFG_RC_FRAME_TIMEOUT_MS)
@@ -112,6 +114,7 @@ void RcControl_Tick(u32 nowMs)
         s_last_sequence = frame.sequence;
         s_last_frame_ms = frame.received_ms;
     }
+    /* 当前实测：左摇杆上下取 CH3，左右取 CH4；通道号转数组下标时减 1。 */
     s_status.throttle_us = frame.channel[CFG_RC_THROTTLE_CH - 1U];
     s_status.steering_us = frame.channel[CFG_RC_STEERING_CH - 1U];
     s_status.enable_us = frame.channel[CFG_RC_ENABLE_CH - 1U];
@@ -124,8 +127,8 @@ void RcControl_Tick(u32 nowMs)
     s_status.throttle = Rc_Axis(s_status.throttle_us, CFG_RC_THROTTLE_REVERSE);
     s_status.steering = Rc_Axis(s_status.steering_us, CFG_RC_STEERING_REVERSE);
 
-    /* Low is an immediate stop and the required acknowledgement after startup
-     * or any failsafe. Mid-position does not count as observing low. */
+    /* 低于使能高位门限就立即停车；上电或失控保护后，必须先观察到低位。
+     * 开关停在中间位置也会停车，但不算完成低位确认。 */
     if (s_status.enable_us < CFG_RC_ENABLE_HIGH_US)
     {
         if (s_status.enable_us <= CFG_RC_ENABLE_LOW_US) { s_status.need_enable_low = 0; }
@@ -158,7 +161,7 @@ void RcControl_Tick(u32 nowMs)
                 s_neutral_timing = 0;
             }
         }
-        /* Still no output on the exact frame that completes arming. */
+        /* 即使本帧刚完成回中解锁，也保持停车，从后续新帧开始响应摇杆。 */
         Motion_StopImmediate();
         return;
     }
@@ -166,11 +169,20 @@ void RcControl_Tick(u32 nowMs)
     if (fresh != 0U)
     {
         base = s_status.throttle * CFG_RC_MAX_SPEED_HZ / 1000;
-        /* Preserve steering authority through zero throttle for a slow pivot.
-         * The floor joins continuously to proportional steering at higher
-         * speed. Positive steering always means nose right, also in reverse. */
-        turn = Rc_Abs(base);
-        if (turn < CFG_RC_PIVOT_MAX_HZ) { turn = CFG_RC_PIVOT_MAX_HZ; }
+        if (s_status.throttle == 0)
+        {
+            /* 前后轴回中：只做原地转向，两侧等速反向，绝不是停住一侧。
+             * 中位死区内的前后抖动也归入此模式；左右都回中则两侧均为 0。 */
+            turn = CFG_RC_PIVOT_MAX_HZ;
+        }
+        else
+        {
+            /* 有前后输入：只做同向差速，转向差量必须小于基础速度绝对值。
+             * 默认最多增减 50%，满舵内侧轮仍有速度，不会停止或反转。
+             * 此处不套用原地转向速度下限，避免低油门时把内侧轮混成反向。 */
+            turn = Rc_Abs(base) * (s32)CFG_RC_DRIVE_TURN_PERCENT / 100;
+        }
+        /* 正转向量始终使车头向右，倒车时也保持这一含义。 */
         turn = turn * s_status.steering / 1000;
         left = base + turn;
         right = base - turn;
@@ -178,6 +190,7 @@ void RcControl_Tick(u32 nowMs)
         if (Rc_Abs(right) > peak) { peak = Rc_Abs(right); }
         if (peak > CFG_RC_MAX_SPEED_HZ)
         {
+            /* 两侧同比例限幅，保留速度差与行驶方向。 */
             left = (s32)((int64_t)left * CFG_RC_MAX_SPEED_HZ / peak);
             right = (s32)((int64_t)right * CFG_RC_MAX_SPEED_HZ / peak);
         }

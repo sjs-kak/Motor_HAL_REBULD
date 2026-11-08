@@ -1,9 +1,9 @@
 #include "ibus.h"
 #include "osal.h"
 
-/* Standard servo frame: 20 40 + 14 little-endian u16 + little-endian checksum.
- * checksum = 0xFFFF - sum(bytes[0..29]). Independent implementation; format
- * reference: https://github.com/bmellink/IBusBM (protocol description). */
+/* 标准舵机帧：帧头 0x20 0x40 + 14 个小端 u16 通道值 + 小端校验和。
+ * 校验和 = 0xFFFF - 前 30 字节之和。代码独立实现，帧格式参考：
+ * https://github.com/bmellink/IBusBM （协议说明）。 */
 #define IBUS_BYTE_GAP_MS 5U
 
 static u8 s_buffer[IBUS_FRAME_SIZE];
@@ -29,8 +29,8 @@ void Ibus_Init(void)
     Osal_ExitCritical(key);
 }
 
-/* Keep a possible partial header after corruption/insertion/deletion.
- * Bounded by 32 bytes, including when payload contains 20 40. */
+/* 数据损坏、插入或丢失字节后，保留可能的完整或部分帧头以重新同步。
+ * 即使通道数据中出现 0x20 0x40，处理范围也限定在 32 字节内。 */
 static void Ibus_Resync(void)
 {
     u8 start;

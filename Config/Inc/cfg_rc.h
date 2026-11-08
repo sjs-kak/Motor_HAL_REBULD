@@ -9,7 +9,7 @@
  *   CFG_RC_SOURCE_IBUS  ← 默认。USART3 + PB11，读 SERVO i-BUS 串行总线。
  *                          优点是只需要一根信号线、14 个通道、抗干扰好；
  *                          缺点是没有可靠的"射频丢失"标志，必须靠 CH5 开关
- *                          的 failsafe 位置兜底（见下面的 CFG_RC_ENABLE_*）。
+ *                          的失控保护位置兜底（见下面的 CFG_RC_ENABLE_*）。
  *
  *   CFG_RC_SOURCE_PWM   ← 备选。TIM3_CH1 + PA6 输入捕获，读 PPM/CPPM 单线。
  *                          优点是不依赖串口、时序完全可见；
@@ -40,16 +40,20 @@
  * ============================================================================ */
 #if (CFG_RC_SOURCE_IBUS != 0)
 
-/* 通道分配。本发射机 2026-10-27 实测：右摇杆垂直 = CH3，左摇杆水平 = CH4。
- * 通道号是 ONE based（1..14），与 rc_control.c 里的 0..13 下标差 1。
- * ⚠️ 换模型/换手（Mode 1↔2）后必须重新实测，否则"推前进变成转弯"。 */
-#define CFG_RC_THROTTLE_CH          3U
-#define CFG_RC_STEERING_CH          4U
-#define CFG_RC_ENABLE_CH            5U   /* 分配 SWA；failsafe MUST be 1000 */
+/* 当前遥控器实测为左摇杆单杆控制：
+ *   左摇杆上下 = CH3，控制前进、后退和速度；
+ *   左摇杆左右 = CH4，控制左右转向；斜推时同时控制行驶和转向。
+ *   右摇杆未参与车辆控制，CH5（SWA）作为使能开关。
+ * 程序只按通道号取值，物理摇杆的对应关系由遥控器设置决定。
+ * 通道号从 1 开始（1..14），与 rc_control.c 里的 0..13 下标差 1。
+ * ⚠️ 更换模型或摇杆模式后必须重新实测通道对应关系。 */
+#define CFG_RC_THROTTLE_CH          3U   /* 左摇杆上下：前进、后退和速度 */
+#define CFG_RC_STEERING_CH          4U   /* 左摇杆左右：转向 */
+#define CFG_RC_ENABLE_CH            5U   /* 分配 SWA；失控保护值必须设为 1000µs */
 #define CFG_RC_THROTTLE_REVERSE     0U
 #define CFG_RC_STEERING_REVERSE     0U
 
-/* 摇杆行程（µs）。i-BUS 原生就是 µs 量纲，1000/1500/2000 是标准 Mode 2 行程。 */
+/* 摇杆行程（µs）：1000 为下限，1500 为中位，2000 为上限。 */
 #define CFG_RC_INPUT_MIN_US         1000U
 #define CFG_RC_INPUT_CENTER_US      1500U
 #define CFG_RC_INPUT_MAX_US         2000U
@@ -64,10 +68,10 @@
 #define CFG_RC_DEADBAND_US          50U
 
 /* CH5（SWA）作为"使能开关"的判据：
- *   < 1200µs  → 视为 LOW（待命，允许上电/解锁）
- *   > 1800µs  → 视为 HIGH（武装）
- *   中间      → 视为"不确定"，状态机保持等待，不冒险
- * failsafe 必须设成 LOW，这样射频一丢，开关自动回到"待命"，车停。 */
+ *   <= 1200µs → 低位：停车，并确认上电或失控保护后的重新使能操作
+ *   >= 1800µs → 高位：先观察到低位，再回中保持 500ms 后才允许行驶
+ *   中间      → 停车，但不算观察到低位
+ * 接收机的失控保护必须把 CH5 设成低位（1000µs），这样射频一丢就停车。 */
 #define CFG_RC_ENABLE_LOW_US        1200U
 #define CFG_RC_ENABLE_HIGH_US       1800U
 
@@ -81,10 +85,16 @@
 #define CFG_RC_NEUTRAL_MAX_GAP_MS   50U
 
 /* 摇杆满量程对应的车速（Hz）。1000 = 满杆跑 CFG_RC_MAX_SPEED_HZ。 */
-#define CFG_RC_MAX_SPEED_HZ         2500
+#define CFG_RC_MAX_SPEED_HZ        5000
 
-/* 零油门时的转向地板：原地转向时两侧速度取 ±该值，避免"油门 0 就转不动"。
- * 它同时也是低油门时转向权重的下限。填 0 表示关掉这个地板。 */
+/* 行驶中的转向差量上限，占基础速度绝对值的百分比，必须大于 0 且小于 100。
+ * 默认 50：满舵时两侧为基础速度的 1.5 倍和 0.5 倍，再同比例限幅。
+ * 前进或后退中，两侧始终同向且非零；值越大转弯越急。 */
+#define CFG_RC_DRIVE_TURN_PERCENT   50
+
+/* 原地转向的满舵速度（Hz），仅在前后轴回中时使用。
+ * 右转时左侧为正、右侧为负，左转时相反；两侧绝对值相等。
+ * 速度随左右推杆幅度变化。填 0 表示关闭原地转向。 */
 #define CFG_RC_PIVOT_MAX_HZ         600
 
 /* 状态日志的最小间隔（ms）：状态不变时也按这个周期打一行，方便现场观察。 */

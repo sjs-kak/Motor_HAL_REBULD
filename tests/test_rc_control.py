@@ -236,7 +236,7 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(self.status().state, WAIT_NEUTRAL)
         self.assertEqual(self.speeds(), (0, 0))
 
-    def test_both_sticks_must_remain_neutral(self):
+    def test_both_axes_must_remain_neutral(self):
         self.tick()
         self.channels[ENABLE] = 2000
         for _ in range(30):
@@ -280,25 +280,98 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(LIB.Test_GetCen(0), 0)
         self.assertEqual(LIB.Test_GetCen(1), 0)
 
-    def test_turning_is_bounded_and_pivot_at_zero_throttle_is_limited(self):
+    def test_pivot_targets_are_equal_and_opposite_with_neutral_throttle(self):
         self.arm()
+        # 前后轴在中位死区内时，左右推杆始终让两侧等速反向。
+        for throttle in (1450, 1500, 1550):
+            for steering, expected in ((2000, (600, -600)), (1000, (-600, 600)),
+                                       (1775, (300, -300)), (1225, (-300, 300))):
+                with self.subTest(throttle=throttle, steering=steering):
+                    self.channels[THROTTLE] = throttle
+                    self.channels[STEERING] = steering
+                    self.tick()
+                    self.assertEqual((self.status().target_left, self.status().target_right), expected)
+
+    def test_full_driving_turn_keeps_both_sides_moving_in_same_direction(self):
+        self.arm()
+        # 四个斜推极限都应是同向差速；满速限幅后仍保留内侧轮速度。
+        for throttle, steering, expected in ((2000, 2000, (2500, 833)),
+                                             (2000, 1000, (833, 2500)),
+                                             (1000, 2000, (-833, -2500)),
+                                             (1000, 1000, (-2500, -833))):
+            with self.subTest(throttle=throttle, steering=steering):
+                self.channels[THROTTLE] = throttle
+                self.channels[STEERING] = steering
+                for _ in range(260):
+                    self.tick()
+                self.assertEqual((self.status().target_left, self.status().target_right), expected)
+                self.assertEqual(self.speeds(), expected)
+                for side in (0, 1):
+                    self.assertEqual(LIB.Test_GetCen(side), 1)
+                    self.assertEqual(LIB.Test_GetCcer(side) & 17, 17)
+                    self.assertGreater(LIB.Test_GetFrequency(side * 2), 0)
+                # 同侧前后轮方向一致；按车体方向还原右侧镜像安装。
+                logical = [LIB.Test_GetDir(i) ^ (i >= 2) for i in range(4)]
+                self.assertEqual(logical, [int(throttle > 1500)] * 4)
+
+    def test_driving_turns_never_stop_or_reverse_inner_side_even_at_low_throttle(self):
+        self.arm()
+        # 覆盖死区外最小输入、低速、满速，以及左右转向，防止转向下限混入行驶模式。
+        for throttle in (1000, 1300, 1440, 1449, 1551, 1560, 1700, 2000):
+            for steering in (1000, 1225, 1500, 1775, 2000):
+                with self.subTest(throttle=throttle, steering=steering):
+                    self.channels[THROTTLE] = throttle
+                    self.channels[STEERING] = steering
+                    self.tick()
+                    left, right = self.status().target_left, self.status().target_right
+                    self.assertGreater(left * right, 0)
+                    self.assertEqual(left > 0, throttle > 1500)
+                    self.assertLessEqual(max(abs(left), abs(right)), 2500)
+                    if steering > 1550:
+                        self.assertGreater(left, right)
+                    elif steering < 1450:
+                        self.assertLess(left, right)
+                    else:
+                        self.assertEqual(left, right)
+
+    def test_driving_turn_to_pivot_and_back_ramps_through_zero(self):
+        self.drive()
         self.channels[STEERING] = 2000
-        self.tick()
-        self.assertEqual((self.status().target_left, self.status().target_right), (600, -600))
-        self.channels[STEERING] = 1000
-        self.tick()
-        self.assertEqual((self.status().target_left, self.status().target_right), (-600, 600))
-        self.channels[STEERING] = 2000
+        for _ in range(130):
+            self.tick()
+        self.assertEqual(self.speeds(), (2500, 833))
+        # 前后回中后切换为原地右转，右侧轮先减速到零再反转。
+        self.channels[THROTTLE] = 1500
+        previous = self.speeds()
+        saw_zero = False
+        for _ in range(170):
+            self.tick()
+            current = self.speeds()
+            if current[1] == 0:
+                saw_zero = True
+            if current[1] < 0:
+                self.assertTrue(saw_zero)
+            for side in (0, 1):
+                self.assertLessEqual(abs(current[side] - previous[side]), 20)
+            previous = current
+        self.assertEqual(self.speeds(), (600, -600))
+        logical = [LIB.Test_GetDir(i) ^ (i >= 2) for i in range(4)]
+        self.assertEqual(logical, [1, 1, 0, 0])
+        for side in (0, 1):
+            self.assertGreater(LIB.Test_GetFrequency(side * 2), 0)
         self.channels[THROTTLE] = 2000
-        self.tick()
-        self.assertEqual((self.status().target_left, self.status().target_right), (2500, 0))
-        self.channels[STEERING] = 1000
-        self.tick()
-        self.assertEqual((self.status().target_left, self.status().target_right), (0, 2500))
-        self.channels[THROTTLE] = 1000
-        self.channels[STEERING] = 2000
-        self.tick()
-        self.assertEqual((self.status().target_left, self.status().target_right), (0, -2500))
+        saw_zero = False
+        for _ in range(130):
+            self.tick()
+            current = self.speeds()
+            if current[1] == 0:
+                saw_zero = True
+            if current[1] > 0:
+                self.assertTrue(saw_zero)
+            for side in (0, 1):
+                self.assertLessEqual(abs(current[side] - previous[side]), 20)
+            previous = current
+        self.assertEqual(self.speeds(), (2500, 833))
 
     def test_pivot_center_stops_and_disable_gates_both_sides(self):
         self.arm()
@@ -350,7 +423,7 @@ class RemoteTests(unittest.TestCase):
 
     def test_this_transmitter_captured_ch3_reverse_sample(self):
         self.arm()
-        # Captured while the user held the right stick down; CH2 stayed centered.
+        # 当前实测由左摇杆上下控制 CH3，CH2 不参与前后控制。
         self.channels[:6] = [1526, 1509, 1135, 1528, 2000, 2000]
         self.tick()
         self.assertEqual(self.status().throttle_us, 1135)

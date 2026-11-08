@@ -8,7 +8,7 @@
 
 typedef struct
 {
-    u16 channel[IBUS_CHANNEL_COUNT]; /* CH1 = channel[0]. */
+    u16 channel[IBUS_CHANNEL_COUNT]; /* 通道值；CH1 对应 channel[0]，依次类推 */
     u32 received_ms;
     u32 sequence;
 } IbusFrame;
@@ -20,9 +20,9 @@ typedef struct
     u32 discarded_bytes;
 } IbusStats;
 
-/* Init before starting UART RX. FeedByte runs in the RX interrupt;
- * GetLatest / GetStats copy consistent snapshots in a short critical section.
- * A bad frame NEVER refreshes received_ms. No logs/motor calls in the ISR. */
+/* 启动串口接收前先初始化，FeedByte 在接收中断中执行。
+ * GetLatest / GetStats 在短临界区内复制一致快照。
+ * 错误帧不更新 received_ms；中断中禁止打印日志或调用电机接口。 */
 void Ibus_Init(void);
 void Ibus_FeedByte(u8 byte);
 u8   Ibus_GetLatest(IbusFrame *out);
